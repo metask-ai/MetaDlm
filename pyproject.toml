@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "metadlm-sglang"
+version = "1.0.0"
+description = "Official SGLang inference runtime for MetaDlm-35B-A3B"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [{name = "Metask Lab"}]
+dependencies = [
+    "safetensors>=0.4.0",
+]
+
+[project.scripts]
+metadlm-serve = "metadlm_sglang.cli:main"
+
+[tool.setuptools]
+packages = ["metadlm_sglang", "sglang_q4", "sglang_kernels", "sglang_p2_fused"]
+py-modules = ["sampler_sglang_runtime"]

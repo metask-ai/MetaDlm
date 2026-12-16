@@ -1,0 +1,11 @@
+MetaDlm Inference Runtime (metask-ai/MetaDlm)
+Copyright 2026 Metask Lab. Licensed under the Apache License, Version 2.0.
+
+UPSTREAM PROVENANCE & ATTRIBUTIONS
+----------------------------------
+1. Foundation Backbone (`Qwen/Qwen4-35B-A3B`):
+   MetaDlm-35B-A3B builds upon Qwen/Qwen4-35B-A3B (Apache-2.0) with zero mutated
+   base verification weight bytes.
+
+2. Runtime Engine (`SGLang`):
+   Designed as a drop-in runtime plugin for SGLang >= 1.0.0 (Apache-2.0).
