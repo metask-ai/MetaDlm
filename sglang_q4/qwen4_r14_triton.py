@@ -4087,6 +4087,7 @@ class PostVerifyAcceptCommitGraph:
         p_min: float = 0.05,
         max_new_tokens_remaining: Optional[torch.Tensor] = None,
         post_think_state: Optional[torch.Tensor] = None,
+        probation_state: Optional[torch.Tensor] = None,
         think_exact_override: bool = False,
         commit_mamba_fn: Optional[Callable[[torch.Tensor, torch.Tensor], None]] = None,
         snapshot_external_state_fn: Optional[Callable[[], Any]] = None,
@@ -4103,6 +4104,7 @@ class PostVerifyAcceptCommitGraph:
         self.vocab_size = int(vocab_size)
         self.device = device
         self.post_think_state = post_think_state
+        self.probation_state = probation_state
         self.think_exact_override = think_exact_override
         self.verify_mode = str(verify_mode).strip().lower()
         self.delta = float(delta)
@@ -4291,7 +4293,8 @@ class PostVerifyAcceptCommitGraph:
                 target_logits,
                 self.static_draft_ids,
                 verify_mode="margin_gated",
-                post_think_state=self.post_think_state, req_pool_indices=self.req_pool_indices, row_active=self.row_active,
+                post_think_state=self.post_think_state, probation_state=self.probation_state,
+                req_pool_indices=self.req_pool_indices, row_active=self.row_active,
                 think_exact_override=self.think_exact_override,
                 delta=self.prose_delta,
                 margin_fork=self.margin_fork,
@@ -4517,6 +4520,7 @@ class PostVerifyAcceptCommitGraph:
             0 if self.strict_token_mask is None else int(self.strict_token_mask.data_ptr()),
         )
         snap_phase = self.post_think_state.clone() if self.post_think_state is not None else None
+        snap_prob = self.probation_state.clone() if self.probation_state is not None else None
         snap_seen = self.seen_mask.clone()
         snap_cl = self.clean_lens.clone()
         snap_rem_pre = self.rem_pre.clone()
@@ -4565,6 +4569,8 @@ class PostVerifyAcceptCommitGraph:
             main_stream.wait_stream(self._capture_stream)
             if snap_phase is not None:
                 self.post_think_state.copy_(snap_phase)
+            if snap_prob is not None:
+                self.probation_state.copy_(snap_prob)
             self.seen_mask.copy_(snap_seen)
             self.clean_lens.copy_(snap_cl)
             self.rem_pre.copy_(snap_rem_pre)

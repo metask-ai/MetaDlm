@@ -14,6 +14,7 @@ def main() -> None:
         messages=[
             {"role": "user", "content": "Prove that the square root of 2 is irrational in three concise steps."}
         ],
+        reasoning_effort=os.environ.get("METADLM_REASONING_EFFORT", "high"),  # "xhigh" | "high" | "low" | "off"
         temperature=0.6,
         max_tokens=512,
     )

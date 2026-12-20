@@ -130,11 +130,17 @@ def _install_sglang_config_and_model_bridge() -> None:
 def _install_metadlm_cli_patch() -> None:
     try:
         from sglang.srt.server_args import ServerArgs
-        from sglang_q4.qwen4_bd_mode import _SetBDMode, _apply_qwen4_bd_defaults, install_server_args_patch
+        from sglang_q4.qwen4_bd_mode import (
+            _SetBDMode,
+            _apply_qwen4_bd_defaults,
+            install_qwen4_reasoning_effort_patch,
+            install_server_args_patch,
+        )
     except Exception:
         return
 
     install_server_args_patch()
+    install_qwen4_reasoning_effort_patch()
     if getattr(ServerArgs, "_metadlm_cli_patched", False):
         return
 
@@ -147,7 +153,7 @@ def _install_metadlm_cli_patch() -> None:
             choices=("auto", "exact", "fast"),
             action=_SetBDMode,
             default=argparse.SUPPRESS,
-            help="MetaDlm inference mode: exact (lossless TV=0), fast (bounded-margin), or auto (adaptive).",
+            help="MetaDlm inference mode (default: auto): auto (adaptive), exact (lossless TV=0), or fast (bounded-margin).",
         )
         return res
 

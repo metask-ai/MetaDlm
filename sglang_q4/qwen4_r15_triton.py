@@ -617,7 +617,7 @@ if HAS_TRITON:
 
     @triton.jit
     def _r15_verify_block_margin_decide_kernel(
-        state_ptr, slots_ptr, active_ptr, HAS_STATE: tl.constexpr, HAS_ACTIVE: tl.constexpr, THINK_EXACT: tl.constexpr,
+        state_ptr, prob_ptr, slots_ptr, active_ptr, HAS_STATE: tl.constexpr, HAS_PROB: tl.constexpr, HAS_ACTIVE: tl.constexpr, THINK_EXACT: tl.constexpr,
         logits_ptr,
         draft_ids_ptr,
         seen_mask_ptr,
@@ -727,6 +727,12 @@ if HAS_TRITON:
             slot = tl.load(slots_ptr + pid_b)
             closed = tl.load(draft_ids_ptr + pid_b * sd_b) == 248069
             in_post_think = closed | (tl.load(state_ptr + slot, mask=active, other=1) != 0) | THINK_EXACT
+        prob_exact = False
+        if HAS_PROB:
+            prob_act = tl.load(active_ptr + pid_b) != 0 if HAS_ACTIVE else True
+            prob_slot = tl.where(prob_act, tl.load(slots_ptr + pid_b), 0)
+            prob_rem = tl.load(prob_ptr + prob_slot, mask=prob_act, other=0)
+            prob_exact = prob_rem > 0
         emitted_cnt = 0
         num_acc_drafts = 0
         done = False
@@ -865,6 +871,8 @@ if HAS_TRITON:
                         ratio_thresh = ratio_min * p_top1
                         accepted = d_fin & (p_d >= ent_thresh) & (p_d >= ratio_thresh)
 
+                if HAS_PROB:
+                    accepted = tl.where(prob_exact, d_tok == v_greedy, accepted)
                 if HAS_STATE:
                     accepted = tl.where(in_post_think, d_tok == v_greedy, accepted)
                     committed_close = tl.where(accepted, d_tok, v_greedy) == 248069
@@ -923,6 +931,9 @@ if HAS_TRITON:
         if HAS_STATE:
             if closed & active:
                 tl.store(state_ptr + slot, 1)
+        if HAS_PROB:
+            if prob_exact & prob_act:
+                tl.store(prob_ptr + prob_slot, prob_rem - 1)
 
         if UPDATE_SEEN_MASK:
             for j in range(0, B):
@@ -962,11 +973,26 @@ def latch_committed_close(state, slots, anchors, tokens, lengths, active=None):
         closed &= active.bool()
     state.scatter_reduce_(0, indices, closed.byte(), reduce="amax", include_self=True)
 
+def decrement_probation_rounds(probation_state, slots, active=None):
+    if probation_state is None:
+        return
+    indices = slots.long()
+    if active is not None:
+        act = active.bool()
+        indices = torch.where(act, indices, 0)
+        step = ((probation_state[indices] > 0) & act).byte()
+    else:
+        step = (probation_state[indices] > 0).byte()
+    dec_mask = torch.zeros_like(probation_state)
+    dec_mask.scatter_reduce_(0, indices, step, reduce="amax", include_self=True)
+    probation_state.sub_(dec_mask)
+
 def verify_block_r15_margin_gated_ref(
     target_logits: torch.Tensor,
     draft_ids: torch.Tensor,
     *,
     post_think_state: Optional[torch.Tensor] = None,
+    probation_state: Optional[torch.Tensor] = None,
     row_active: Optional[torch.Tensor] = None,
     req_pool_indices: Optional[torch.Tensor] = None,
     think_exact_override: bool = False,
@@ -991,6 +1017,7 @@ def verify_block_r15_margin_gated_ref(
     chunk_rows: int = 16,
 ) -> R15MarginVerifyResult:
     _validate_phase_inputs(post_think_state, req_pool_indices, draft_ids)
+    _validate_phase_inputs(probation_state, req_pool_indices, draft_ids)
     mode = str(verify_mode).strip().lower()
     if mode not in ("exact", "entropy", "margin_gated"):
         raise ValueError(f"Unsupported verify_mode={verify_mode!r}; expected 'exact', 'entropy', or 'margin_gated'")
@@ -1205,6 +1232,13 @@ def verify_block_r15_margin_gated_ref(
             tok_strict = is_eos | g_is_eos | d_ctrl | g_ctrl | d_bm | g_bm
             step_acc = (d_toks == greedy_r) | ((~tok_strict) & relaxed_ok_all)
 
+        if probation_state is not None:
+            pslots = req_pool_indices if row_active is None else torch.where(row_active.bool(), req_pool_indices, 0)
+            prob_on = probation_state[pslots.long()] > 0
+            if row_active is not None:
+                prob_on = prob_on & row_active.bool()
+            step_acc = torch.where(prob_on[:, None], d_toks == greedy_r, step_acc)
+
         if post_think_state is not None:
             closed = (d_long[:, :-1] == QWEN4_THINK_CLOSE_TOKEN_ID).cumsum(dim=1) > 0
             slots = req_pool_indices if row_active is None else torch.where(row_active.bool(), req_pool_indices, 0)
@@ -1258,6 +1292,8 @@ def verify_block_r15_margin_gated_ref(
 
     if post_think_state is not None:
         latch_committed_close(post_think_state, req_pool_indices, draft_ids[:, 0], next_token_ids, accept_lens, row_active)
+    if probation_state is not None:
+        decrement_probation_rounds(probation_state, req_pool_indices, row_active)
 
     last_pos = (accept_lens.to(dtype=torch.int64) - 1).clamp(0, b_sz - 1)
     last_tok = next_token_ids.gather(1, last_pos.unsqueeze(1)).squeeze(1)
@@ -1313,6 +1349,7 @@ def triton_verify_block_r15_margin_gated(
     draft_ids: torch.Tensor,
     *,
     post_think_state: Optional[torch.Tensor] = None,
+    probation_state: Optional[torch.Tensor] = None,
     row_active: Optional[torch.Tensor] = None,
     req_pool_indices: Optional[torch.Tensor] = None,
     think_exact_override: bool = False,
@@ -1338,6 +1375,7 @@ def triton_verify_block_r15_margin_gated(
     block_v: int = 1024,
 ) -> R15MarginVerifyResult:
     _validate_phase_inputs(post_think_state, req_pool_indices, draft_ids)
+    _validate_phase_inputs(probation_state, req_pool_indices, draft_ids)
     mode = str(verify_mode).strip().lower()
     if mode not in ("exact", "entropy", "margin_gated"):
         raise ValueError(f"Unsupported verify_mode={verify_mode!r}; expected 'exact', 'entropy', or 'margin_gated'")
@@ -1372,7 +1410,8 @@ def triton_verify_block_r15_margin_gated(
         return verify_block_r15_margin_gated_ref(
             logits,
             draft_ids,
-            post_think_state=post_think_state, req_pool_indices=req_pool_indices, row_active=row_active,
+            post_think_state=post_think_state, probation_state=probation_state,
+            req_pool_indices=req_pool_indices, row_active=row_active,
             think_exact_override=think_exact_override,
             verify_mode=mode,
             delta=eff_prose_delta,
@@ -1531,9 +1570,10 @@ def triton_verify_block_r15_margin_gated(
 
     _r15_verify_block_margin_decide_kernel[(bs,)](
         post_think_state if post_think_state is not None else draft_ids,
+        probation_state if probation_state is not None else draft_ids,
         req_pool_indices if req_pool_indices is not None else draft_ids,
         row_active if row_active is not None else draft_ids,
-        post_think_state is not None, row_active is not None, think_exact_override,
+        post_think_state is not None, probation_state is not None, row_active is not None, think_exact_override,
         logits,
         draft_ids,
         sm_t,
@@ -1682,12 +1722,13 @@ class HysteresisReqState:
         return max(0, int(self.clean_len) - int(self.mtp_synced_len))
 
 def r15_verify_draft_decide_step(logits, draft, cfg, strict_mask, mask_id, delta,
-                                 inputs, post_think_state, req_pool_indices, think_exact_override):
+                                 inputs, post_think_state, req_pool_indices, think_exact_override,
+                                 probation_state=None):
     return triton_verify_block_r15_margin_gated(
         logits, draft, verify_mode="margin_gated", delta=delta, margin_fork=cfg.margin_fork,
         prose_delta=cfg.prose_delta, ratio_min=cfg.ratio_min, p_min=cfg.p_min,
         strict_token_mask=strict_mask, mask_token_id=mask_id,
-        post_think_state=post_think_state, req_pool_indices=req_pool_indices,
+        post_think_state=post_think_state, probation_state=probation_state, req_pool_indices=req_pool_indices,
         think_exact_override=think_exact_override, seen_mask=inputs["seen_mask"],
         presence_penalty=inputs["presence_penalty"], repetition_penalty=inputs["repetition_penalty"],
         eos_ids=inputs["eos_ids"], strict_exact_ids=inputs["strict_exact_ids"],

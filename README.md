@@ -2,13 +2,13 @@
 
 <p align="left">
   <a href="https://huggingface.co/metask-ai/MetaDlm-35B-A3B"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-MetaDlm--35B--A3B-7c3aed" alt="Hugging Face"></a>
-  <a href="https://dlm.vspeak.top"><img src="https://img.shields.io/badge/Technical%20Report-dlm.vspeak.top-660874" alt="Technical Report"></a>
+  <a href="https://lab.metask-ai.com/metadlm"><img src="https://img.shields.io/badge/Technical%20Report-lab.metask--ai.com%2Fmetadlm-660874" alt="Technical Report"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-0f766e" alt="License"></a>
 </p>
 
 Official inference runtime for **[`metask-ai/MetaDlm-35B-A3B`](https://huggingface.co/metask-ai/MetaDlm-35B-A3B)** — an open-weights `1M`-context native multimodal (`text + image + video`) block-diffusion language model (`35B` total / `3B` active MoE).
 
-Installing `metadlm-sglang` automatically registers the `MetaDlmForConditionalGeneration` architecture, fused Triton dual-stream block-diffusion kernels, and the `--metadlm-mode {exact,fast,auto}` CLI gear on **SGLang 1.0.0+**.
+Installing `metadlm-sglang` automatically registers the `MetaDlmForConditionalGeneration` architecture, fused Triton dual-stream block-diffusion kernels, and the `--metadlm-mode {auto,exact,fast}` CLI gear (default: **`auto`**) on **SGLang 1.0.0+**, while remaining 100% compatible with native Qwen4 request-level `reasoning_effort` (`xhigh` / `high` / `low` / `off`) and `enable_thinking` controls.
 
 ---
 
@@ -40,7 +40,7 @@ Once installed, `metadlm-sglang` auto-activates whenever `sglang.launch_server` 
 
 ## Quickstart: Launch OpenAI-Compatible Server
 
-### 1. Lossless Exact Mode (`--metadlm-mode exact`, `TV = 0`)
+### 1. Default Adaptive Mode (`--metadlm-mode auto`, default when omitted)
 
 ```bash
 python3 -m sglang.launch_server \
@@ -50,18 +50,25 @@ python3 -m sglang.launch_server \
   --tp-size 1 \
   --dtype bfloat16 \
   --mem-fraction-static 0.90 \
-  --metadlm-mode exact
+  --metadlm-mode auto
 ```
 
-*(Equivalent CLI shorthand: `metadlm-serve --model-path metask-ai/MetaDlm-35B-A3B --trust-remote-code --metadlm-mode exact`.)*
+*(Equivalent CLI shorthand: `metadlm-serve --model-path metask-ai/MetaDlm-35B-A3B --trust-remote-code`; omitting `--metadlm-mode` defaults to `auto`.)*
 
-### 2. Inference Gears (`--metadlm-mode`)
+### 2. Inference Modes (`--metadlm-mode`) & Native Qwen4 Reasoning Gears
+
+`--metadlm-mode` selects the server-side parallel decoding & verification policy, and works **simultaneously** with Qwen4-35B's native per-request reasoning gears (`reasoning_effort` / `enable_thinking`):
 
 | Mode | CLI Flag | Behavior | Recommended Workload |
 | :--- | :--- | :--- | :--- |
-| **`exact`** | `--metadlm-mode exact` | Strict lossless block verification (`TV = 0`, `δ = 0.0`) across the entire sequence. | Math, formal reasoning, code generation, tool calling, strict evaluation. |
-| **`fast`** | `--metadlm-mode fast` | Exact verification during `<think>...</think>`, relaxed margin gate (`δ = 0.6`, tunable via `METADLM_VERIFY_DELTA`) on post-reasoning prose. | High-throughput interactive chat, drafting, and long-form generation. |
-| **`auto`** | `--metadlm-mode auto` | Workload-adaptive dual-gear routing across concurrency and context depth. | Mixed multi-user production traffic. |
+| **`auto`** *(default)* | `--metadlm-mode auto` | Workload-adaptive dual-gear routing: bounded-margin 40L block-diffusion inside `<think>`, strict exact (`δ = 0.0`) after `</think>`, and automatic handoff to native 1L-MTP at `bs >= 2` or `seq_len >= 768K`. | Default production & interactive serving across single-stream and concurrent traffic. |
+| **`exact`** | `--metadlm-mode exact` | Strict lossless block verification (`TV = 0`, `δ = 0.0`) across the entire sequence (including `<think>`). | Formal math/proofs, deterministic code/tool evaluation, and strict benchmarking. |
+| **`fast`** | `--metadlm-mode fast` | Bounded-margin approximate verification (`δ = 0.6`, tunable via `METADLM_VERIFY_DELTA`) during `<think>...</think>`, strict exact verification (`δ = 0.0`) on post-reasoning output. | Dedicated single-stream or `bs = 2..8` long-reasoning queues. |
+
+| Per-Request Qwen4 Gear | OpenAI / SGLang Request Field | Simultaneous Effect with `--metadlm-mode` |
+| :--- | :--- | :--- |
+| **`xhigh` / `high` *(default)* / `low`** | `reasoning_effort="high"` *(or `"xhigh"`, `"low"`)* | Injects native Qwen4 effort tier (`<think>` open); accelerates `<think>...</think>` via the active mode (`auto` / `exact` / `fast`) and hardware-latches strict exact verification (`δ = 0.0`) once `</think>` closes. |
+| **`off`** *(or `none`, `enable_thinking=False`)* | `reasoning_effort="off"` *(or `extra_body={"chat_template_kwargs": {"enable_thinking": False}}`)* | Prefills closed `<think></think>` for direct answers and automatically latches `δ = 0.0` strict exact verification from token 0 across all modes (`auto`, `exact`, and `fast`). |
 
 ---
 
@@ -77,6 +84,7 @@ resp = client.chat.completions.create(
     messages=[
         {"role": "user", "content": "Prove that there are infinitely many prime numbers."}
     ],
+    reasoning_effort="high",  # Qwen4 native gears: "xhigh" | "high" | "low" | "off"
     temperature=0.6,
     max_tokens=1024,
 )
@@ -87,7 +95,7 @@ print(resp.choices[0].message.content)
 
 ## Hugging Face `transformers` Inspection & Loading
 
-`metask-ai/MetaDlm-35B-A3B` ships unified `transformers` remote-code definitions (`MetaDlmConfig`, `MetaDlmForConditionalGeneration`, `MetaDlmProcessor`) bundling the frozen backbone together with `self.block_diffusion` (`83.40M` 40-layer parallel draft stream) and `self.coupled_sampler` (`12.63M` recurrent intra-block sampler):
+`metask-ai/MetaDlm-35B-A3B` ships unified `transformers` remote-code definitions (`MetaDlmConfig`, `MetaDlmForConditionalGeneration`, `MetaDlmProcessor`) bundling the frozen backbone together with `self.block_diffusion` (`165.97M` rank-128 40-layer parallel draft stream, pre-merged into `1.35 GiB` FP8 shadow weights at runtime) and `self.coupled_sampler` (`12.63M` recurrent intra-block `B=16` sampler):
 
 ```python
 import torch
@@ -115,7 +123,7 @@ model = AutoModelForImageTextToText.from_pretrained(
   author = {Wei, Fanzhe and Wang, Chenyu and Liu, Li},
   year   = {2026},
   note   = {Metask Lab},
-  url    = {https://dlm.vspeak.top}
+  url    = {https://lab.metask-ai.com/metadlm}
 }
 ```
 

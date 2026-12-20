@@ -1667,14 +1667,41 @@ def _bind_post_think_state(pool, device):
         pool.free = free_and_reset
     return state
 
+def _bind_probation_state(pool, device):
+    existing = getattr(pool, "_qwen4_probation_state", None)
+    if existing is not None:
+        return existing
+    prob = torch.zeros(pool.req_to_token.shape[0], dtype=torch.uint8, device=device)
+    pool._qwen4_probation_state = prob
+    free = getattr(pool, "free", None)
+    if free is not None:
+        def free_and_reset_prob(req, *args, **kwargs):
+            slot = getattr(getattr(req, "kv", req), "req_pool_idx", getattr(req, "req_pool_idx", req))
+            if slot is not None:
+                prob[slot] = 0
+            return free(req, *args, **kwargs)
+        pool.free = free_and_reset_prob
+    return prob
+
 def _reset_post_think_after_warmup(state):
     if state is not None:
         state.fill_(1)
 
-def _initialize_prefill_phase(state, batch):
-    if state is not None and batch.forward_mode.is_extend():
+def _reset_probation_after_warmup(prob_state):
+    if prob_state is not None:
+        prob_state.zero_()
+
+def _initialize_prefill_phase(state, batch, prob_state=None, probation_rounds=0):
+    if not batch.forward_mode.is_extend():
+        return
+    slots = batch.req_pool_indices.long()
+    if state is not None:
         phases = [_prefill_post_think(req) for req in batch.reqs]
-        state[batch.req_pool_indices.long()] = torch.tensor(phases, dtype=torch.uint8, device=state.device)
+        state[slots] = torch.tensor(phases, dtype=torch.uint8, device=state.device)
+    if prob_state is not None:
+        p_init = max(0, min(255, int(probation_rounds)))
+        counts = [0 if getattr(req, "output_ids", None) else p_init for req in batch.reqs]
+        prob_state[slots] = torch.tensor(counts, dtype=torch.uint8, device=prob_state.device)
 
 def is_mrope_draft_delta_disabled() -> bool:
     return env_is_truthy("QWEN4_DISABLE_MROPE_DRAFT_DELTA", "0")
@@ -1743,6 +1770,7 @@ def _make_qwen4_self_spec_worker_class():
 
         _v1_phase_checks = None
         post_think_state: Optional[torch.Tensor] = None
+        probation_state: Optional[torch.Tensor] = None
         _q9_retrace: Optional[Q9ReTraceEngine] = None
         _lazy_mtp_round_seq_counter: int = 0
 
@@ -1786,6 +1814,7 @@ def _make_qwen4_self_spec_worker_class():
             self.bd_mode = resolve_qwen4_bd_mode()
             self.verify_mode = self.bd_mode.verify_mode
             self.post_think_state = None
+            self.probation_state = None
             v_delta_raw = "0.0" if self.verify_mode == "exact" else (os.environ.get("METADLM_VERIFY_DELTA", "").strip() or os.environ.get("QWEN4_Q4_VERIFY_DELTA", "").strip() or "0.60")
             self.verify_delta: Optional[float] = float(v_delta_raw) if v_delta_raw else None
             if self.q4_mode != "verify_only" and self.verify_mode.lower() == "entropy":
@@ -1969,6 +1998,7 @@ def _make_qwen4_self_spec_worker_class():
             self.req_to_token_pool, self.token_to_kv_pool_allocator = self._target_worker.get_memory_pool()
             if self.bd_mode.mode != "legacy":
                 self.post_think_state = _bind_post_think_state(self.req_to_token_pool, self.device)
+                self.probation_state = _bind_probation_state(self.req_to_token_pool, self.device)
             max_bs = self._resolve_max_draft_bs()
             self.max_running_requests = max_bs
             if self.sampler is not None and self.sampler_path and self.sampler_arch not in ("none", ""):
@@ -2104,6 +2134,8 @@ def _make_qwen4_self_spec_worker_class():
             self.flush_timing(allow_empty=False)
             if self.post_think_state is not None:
                 self.post_think_state.fill_(1)
+            if self.probation_state is not None:
+                self.probation_state.zero_()
             self.ledger.reset()
             if self._seen_tracker is not None:
                 self._seen_tracker.reset()
@@ -2596,6 +2628,7 @@ def _make_qwen4_self_spec_worker_class():
             self._sync_draft_graph_observability(write_audit=True)
             self.ledger.measured_sampler_ms = float(self._measured_sampler_ms_by_bs.get(1, 0.0))
             _reset_post_think_after_warmup(self.post_think_state)
+            _reset_probation_after_warmup(self.probation_state)
             if self._kv_avail_at_init is not None and callable(
                 getattr(self.token_to_kv_pool_allocator, "available_size", None)
             ):
@@ -2653,7 +2686,8 @@ def _make_qwen4_self_spec_worker_class():
             )
             strict_bm = self._ensure_strict_token_mask(vocab_size=int(vocab_size)) if vmode_l == "margin_gated" else None
             g3 = PostVerifyAcceptCommitGraph(
-                post_think_state=self.post_think_state, think_exact_override=self.bd_mode.think_exact,
+                post_think_state=self.post_think_state, probation_state=self.probation_state,
+                think_exact_override=self.bd_mode.think_exact,
                 bs=int(bs),
                 block_size=self.block_size,
                 vocab_size=int(vocab_size),
@@ -3069,6 +3103,7 @@ def _make_qwen4_self_spec_worker_class():
                     gres = r15_verify_draft_decide_step(
                         logits_3d, draft_2d, self.r15_margin_cfg, strict_bm, self.mask_token_id,
                         k4_delta, k4_in, self.post_think_state, batch.req_pool_indices, self.bd_mode.think_exact,
+                        self.probation_state,
                     )
                 elif bsz <= QWEN4_K4_TRITON_MAX_BLOCK_SIZE:
                     from sglang_kernels.cut_commit_triton import triton_verify_block_exact_or_entropy
@@ -3471,7 +3506,7 @@ def _make_qwen4_self_spec_worker_class():
 
             bs = len(batch.reqs)
             if not batch.forward_mode.is_decode():
-                _initialize_prefill_phase(self.post_think_state, batch)
+                _initialize_prefill_phase(self.post_think_state, batch, self.probation_state, self.bd_mode.probation_rounds)
                 batch_result = self._target_worker.forward_batch_generation(
                     batch, pp_proxy_tensors=pp_proxy_tensors
                 )
@@ -4864,6 +4899,7 @@ def _make_qwen4_dualgear_worker_class(default_dualgear_mode: str = "r13_runway")
     class Qwen4CloverDualGearWorker(_DraftMropePositions, BaseSpecWorker):
 
         post_think_state: Optional[torch.Tensor] = None
+        probation_state: Optional[torch.Tensor] = None
         _q9_retrace: Optional[Q9ReTraceEngine] = None
         _lazy_mtp_round_seq_counter: int = 0
 
@@ -4920,6 +4956,7 @@ def _make_qwen4_dualgear_worker_class(default_dualgear_mode: str = "r13_runway")
             self.bd_mode = resolve_qwen4_bd_mode()
             self.verify_mode = self.bd_mode.verify_mode
             self.post_think_state = None
+            self.probation_state = None
             v_delta_raw = "0.0" if self.verify_mode == "exact" else (os.environ.get("METADLM_VERIFY_DELTA", "").strip() or os.environ.get("QWEN4_Q4_VERIFY_DELTA", "").strip() or "0.60")
             self.verify_delta: Optional[float] = float(v_delta_raw) if v_delta_raw else None
             if self.q4_mode != "verify_only" and self.verify_mode.lower() == "entropy":
@@ -5379,6 +5416,7 @@ def _make_qwen4_dualgear_worker_class(default_dualgear_mode: str = "r13_runway")
             self.req_to_token_pool, self.token_to_kv_pool_allocator = self._target_worker.get_memory_pool()
             if self.bd_mode.mode != "legacy":
                 self.post_think_state = _bind_post_think_state(self.req_to_token_pool, self.device)
+                self.probation_state = _bind_probation_state(self.req_to_token_pool, self.device)
             self._mtp_draft_worker.alloc_memory_pool(
                 memory_pool_config=kwargs.get("memory_pool_config"),
                 req_to_token_pool=self.req_to_token_pool,
@@ -6014,7 +6052,8 @@ def _make_qwen4_dualgear_worker_class(default_dualgear_mode: str = "r13_runway")
             )
             strict_bm = self._ensure_strict_token_mask(vocab_size=int(vocab_size)) if vmode_l == "margin_gated" else None
             g3 = PostVerifyAcceptCommitGraph(
-                post_think_state=self.post_think_state, think_exact_override=self.bd_mode.think_exact,
+                post_think_state=self.post_think_state, probation_state=self.probation_state,
+                think_exact_override=self.bd_mode.think_exact,
                 bs=int(bs),
                 block_size=self.burst_width,
                 vocab_size=int(vocab_size),
@@ -6095,6 +6134,7 @@ def _make_qwen4_dualgear_worker_class(default_dualgear_mode: str = "r13_runway")
                 self._install_mtp_p1_capture_hook()
             self._verify_mtp_sha_ok()
             _reset_post_think_after_warmup(self.post_think_state)
+            _reset_probation_after_warmup(self.probation_state)
             if self._kv_avail_at_init is not None and callable(
                 getattr(self.token_to_kv_pool_allocator, "available_size", None)
             ):
@@ -6107,6 +6147,8 @@ def _make_qwen4_dualgear_worker_class(default_dualgear_mode: str = "r13_runway")
             self.flush_timing(allow_empty=False)
             if self.post_think_state is not None:
                 self.post_think_state.fill_(1)
+            if self.probation_state is not None:
+                self.probation_state.zero_()
             self.ledger.reset()
             if self._seen_tracker is not None:
                 self._seen_tracker.reset()
@@ -7198,6 +7240,7 @@ def _make_qwen4_dualgear_worker_class(default_dualgear_mode: str = "r13_runway")
                     gres = r15_verify_draft_decide_step(
                         logits_3d, draft_2d, self.r15_margin_cfg, strict_bm, self.mask_token_id,
                         k4_delta, k4_in, self.post_think_state, batch.req_pool_indices, self.bd_mode.think_exact,
+                        self.probation_state,
                     )
                 else:
                     from sglang_kernels.cut_commit_triton import triton_verify_block_exact_or_entropy
@@ -7347,7 +7390,7 @@ def _make_qwen4_dualgear_worker_class(default_dualgear_mode: str = "r13_runway")
 
             bs = len(batch.reqs)
             if not batch.forward_mode.is_decode():
-                _initialize_prefill_phase(self.post_think_state, batch)
+                _initialize_prefill_phase(self.post_think_state, batch, self.probation_state, self.bd_mode.probation_rounds)
                 if self.qsa_staging is not None:
                     self.qsa_staging.disarm()
                 set_active_qsa_staging(None)

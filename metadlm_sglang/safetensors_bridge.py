@@ -63,11 +63,28 @@ def load_coupled_sampler_package(repo_or_path: Union[str, Path]) -> Dict[str, An
     envelope["state_dict"] = state_dict
     return envelope
 
+def _cache_fingerprint(repo_or_path: Union[str, Path], filename: str) -> str:
+    import hashlib
+    try:
+        st_path = _resolve_file(repo_or_path, filename)
+        with safe_open(str(st_path), framework="pt", device="cpu") as f:
+            hdr = f.metadata() or {}
+        src_sha = hdr.get("source_sha256")
+        if src_sha and len(src_sha) >= 12:
+            return str(src_sha)[:12]
+        stat = st_path.stat()
+        raw = f"{st_path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:12]
+    except Exception:
+        return "v1"
+
 def ensure_runtime_pt_cache(model_path: Union[str, Path]) -> Tuple[Path, Path]:
     cache_base = Path(os.environ.get("METADLM_CACHE_DIR") or tempfile.gettempdir()) / "metadlm_runtime_cache"
     cache_base.mkdir(parents=True, exist_ok=True)
-    p1 = cache_base / "draft_stream_bf16.pt"
-    p2 = cache_base / "coupled_sampler_bf16.pt"
+    tag1 = _cache_fingerprint(model_path, "diffusion_stream.safetensors")
+    tag2 = _cache_fingerprint(model_path, "coupled_sampler.safetensors")
+    p1 = cache_base / f"draft_stream_{tag1}_bf16.pt"
+    p2 = cache_base / f"coupled_sampler_{tag2}_bf16.pt"
     if not p1.is_file():
         pkg1 = load_draft_stream_package(model_path)
         tmp1 = cache_base / f".d1.{os.getpid()}.pt"

@@ -5,7 +5,152 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import inspect
 import os
+
+
+_QWEN4_EFFORT_MAP = {
+    "off": "off",
+    "none": "off",
+    "no_think": "off",
+    "disabled": "off",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+    "ultra": "xhigh",
+    "max": "xhigh",
+}
+
+
+def normalize_qwen4_chat_template_kwargs(template_kwargs, allowed_params=None):
+    """Map OpenAI and Qwen4 reasoning_effort / enable_thinking tiers cleanly onto Qwen4's native 4 gears."""
+    out = dict(template_kwargs or {})
+    raw_effort = out.get("reasoning_effort")
+    enable_thinking = out.get("enable_thinking")
+    mapped = None
+    if raw_effort is not None:
+        if isinstance(raw_effort, str):
+            key = raw_effort.strip().lower()
+            if key in _QWEN4_EFFORT_MAP:
+                mapped = _QWEN4_EFFORT_MAP[key]
+            else:
+                try:
+                    raw_effort = float(key)
+                except ValueError:
+                    mapped = raw_effort
+        if mapped is None and isinstance(raw_effort, (int, float)) and not isinstance(raw_effort, bool):
+            val = float(raw_effort)
+            if val <= 0.0:
+                mapped = "off"
+            elif val <= 0.35:
+                mapped = "low"
+            elif val <= 0.75:
+                mapped = "high"
+            else:
+                mapped = "xhigh"
+    if mapped == "off" or enable_thinking is False:
+        out["reasoning_effort"] = "off"
+        out["enable_thinking"] = False
+    elif mapped is not None:
+        out["reasoning_effort"] = mapped
+        if enable_thinking is None:
+            out["enable_thinking"] = True
+    if allowed_params is not None and "thinking" not in allowed_params:
+        out.pop("thinking", None)
+    return out
+
+
+def install_qwen4_reasoning_effort_patch():
+    """Allow Qwen4 native reasoning_effort=('xhigh','high','low','off') and OpenAI tiers simultaneously."""
+    try:
+        from sglang.srt.entrypoints.openai import protocol as oa_proto
+    except Exception:
+        oa_proto = None
+    if oa_proto is not None and not getattr(oa_proto, "_qwen4_effort_patched", False):
+        req_cls = getattr(oa_proto, "ChatCompletionRequest", None)
+        orig_norm = getattr(req_cls, "normalize_reasoning_inputs", None)
+        if req_cls is not None and callable(orig_norm):
+            def _coerce_off(d, key):
+                v = d.get(key)
+                if isinstance(v, str) and v.strip().lower() == "off":
+                    d[key] = "none"
+                    return True
+                return False
+
+            @classmethod
+            def _patched_normalize(cls, values):
+                saw_off = False
+                if isinstance(values, dict):
+                    values = dict(values)
+                    saw_off |= _coerce_off(values, "reasoning_effort")
+                    for sub_key in ("reasoning", "thinking"):
+                        sub = values.get(sub_key)
+                        if isinstance(sub, dict):
+                            sub = dict(sub)
+                            saw_off |= _coerce_off(sub, "effort")
+                            saw_off |= _coerce_off(sub, "reasoning_effort")
+                            values[sub_key] = sub
+                    ctk = values.get("chat_template_kwargs")
+                    if isinstance(ctk, dict):
+                        ctk_eff = ctk.get("reasoning_effort")
+                        if isinstance(ctk_eff, str) and ctk_eff.strip().lower() in ("off", "none", "no_think", "disabled"):
+                            ctk = dict(ctk)
+                            ctk["reasoning_effort"] = "off"
+                            ctk.setdefault("enable_thinking", False)
+                            ctk.setdefault("thinking", False)
+                            values["chat_template_kwargs"] = ctk
+                res = orig_norm(values)
+                if saw_off and isinstance(res, dict):
+                    ctk = dict(res.get("chat_template_kwargs") or {})
+                    ctk.setdefault("reasoning_effort", "off")
+                    ctk["enable_thinking"] = False
+                    ctk["thinking"] = False
+                    res["chat_template_kwargs"] = ctk
+                return res
+
+            req_cls.normalize_reasoning_inputs = _patched_normalize
+            decs = getattr(req_cls, "__pydantic_decorators__", None)
+            mv = getattr(decs, "model_validators", None)
+            if isinstance(mv, dict) and "normalize_reasoning_inputs" in mv:
+                mv["normalize_reasoning_inputs"].func = _patched_normalize.__get__(req_cls, type(req_cls))
+            try:
+                req_cls.model_rebuild(force=True, _types_namespace=vars(oa_proto))
+            except Exception:
+                pass
+        oa_proto._qwen4_effort_patched = True
+
+    try:
+        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+    except Exception:
+        OpenAIServingChat = None
+    if OpenAIServingChat is not None and not getattr(OpenAIServingChat, "_qwen4_effort_patched", False):
+        orig_render = getattr(OpenAIServingChat, "_render_and_encode_chat_template", None)
+        if callable(orig_render):
+            def _patched_render(self, messages, *, tools=None, template_kwargs=None, **kw):
+                tok = getattr(getattr(self, "tokenizer_manager", None), "tokenizer", None)
+                apply_fn = getattr(tok, "apply_chat_template", None)
+                if callable(apply_fn):
+                    allowed = getattr(tok, "_qwen4_tpl_params", None)
+                    if allowed is None:
+                        try:
+                            sig = inspect.signature(apply_fn)
+                            allowed = frozenset(sig.parameters.keys())
+                        except Exception:
+                            allowed = frozenset()
+                        try:
+                            setattr(tok, "_qwen4_tpl_params", allowed)
+                        except Exception:
+                            pass
+                    if "reasoning_effort" in allowed and "enable_thinking" in allowed:
+                        template_kwargs = normalize_qwen4_chat_template_kwargs(
+                            template_kwargs, allowed_params=allowed
+                        )
+                return orig_render(self, messages, tools=tools, template_kwargs=template_kwargs, **kw)
+
+            OpenAIServingChat._render_and_encode_chat_template = _patched_render
+        OpenAIServingChat._qwen4_effort_patched = True
 
 @dataclass(frozen=True)
 class BDMode:
@@ -15,6 +160,7 @@ class BDMode:
     b_cross: int
     d_prior: int
     temp_certified: bool
+    probation_rounds: int = 0
 
     def allows_bd(self, bs: int, seq_len: int, temperature: float, eligible: bool) -> bool:
         return (
@@ -36,7 +182,7 @@ def resolve_qwen4_bd_mode() -> BDMode:
         mode = "auto" if raw_mode is None else raw_mode.strip().lower()
         if mode not in ("auto", "exact", "fast"):
             raise ValueError(f"Unsupported MetaDlm mode: {mode!r}")
-        verify = "exact" if mode == "exact" else "margin_gated"
+        verify = "margin_gated"
     b = int(os.environ.get("QWEN4_AUTO_B_CROSS", "2"))
     d = int(os.environ.get("QWEN4_AUTO_D_PRIOR", "786432"))
     if b < 2 or d <= 0:
@@ -49,7 +195,14 @@ def resolve_qwen4_bd_mode() -> BDMode:
         return val == "1"
 
     think_exact = _flag("QWEN4_AUTO_THINK_EXACT", "0")
-    temp_certified = _flag("QWEN4_AUTO_BD_TEMP_CERTIFIED", "1")
+    temp_certified = _flag("QWEN4_AUTO_BD_TEMP_CERTIFIED", "0")
+    prob_raw = os.environ.get("QWEN4_AUTO_PROBATION_ROUNDS", "0").strip()
+    try:
+        prob_val = int(prob_raw)
+    except ValueError as exc:
+        raise ValueError(f"QWEN4_AUTO_PROBATION_ROUNDS must be an int in [0, 255], got {prob_raw!r}") from exc
+    if not (0 <= prob_val <= 255):
+        raise ValueError(f"QWEN4_AUTO_PROBATION_ROUNDS must be in [0, 255], got {prob_val}")
     return BDMode(
         mode=mode,
         verify_mode=verify,
@@ -57,6 +210,7 @@ def resolve_qwen4_bd_mode() -> BDMode:
         b_cross=b,
         d_prior=d,
         temp_certified=temp_certified,
+        probation_rounds=prob_val if mode == "auto" else 0,
     )
 
 class _SetBDMode(argparse.Action):
@@ -111,10 +265,10 @@ def _apply_qwen4_bd_defaults(args, cli_mode=None):
             args.ple_offload_embedding = True
             if hasattr(args, "ple_offload_backend") and not getattr(args, "ple_offload_backend", None):
                 args.ple_offload_backend = "pinned"
-        max_reqs = int(getattr(args, "max_running_requests", None) or 16)
-        if hasattr(args, "max_running_requests") and getattr(args, "max_running_requests", None) is None:
-            args.max_running_requests = max_reqs
-        if hasattr(args, "enable_linear_replayssm_spec") and (max_reqs + 1) * 16 >= 128:
+        raw_max_reqs = getattr(args, "max_running_requests", None)
+        if hasattr(args, "enable_linear_replayssm_spec") and (
+            raw_max_reqs is None or (int(raw_max_reqs) + 1) * 16 >= 128
+        ):
             args.enable_linear_replayssm_spec = True
             if hasattr(args, "linear_replayssm_cache_len"):
                 cur_len = int(getattr(args, "linear_replayssm_cache_len", 0) or 0)
@@ -170,4 +324,5 @@ def install_server_args_patch():
             return orig_post_init(self, *p, **kw)
 
         ServerArgs.__post_init__ = __post_init__
+    install_qwen4_reasoning_effort_patch()
     ServerArgs._qwen4_bd_patched = True
