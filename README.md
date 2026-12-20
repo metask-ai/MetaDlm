@@ -1,6 +1,7 @@
 # MetaDlm
 
 <p align="left">
+  <a href="https://arxiv.org/abs/2612.25785"><img src="https://img.shields.io/badge/arXiv-2612.25785-b31b1b" alt="arXiv"></a>
   <a href="https://huggingface.co/metask-ai/MetaDlm-35B-A3B"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-MetaDlm--35B--A3B-7c3aed" alt="Hugging Face"></a>
   <a href="https://lab.metask-ai.com/metadlm"><img src="https://img.shields.io/badge/Technical%20Report-lab.metask--ai.com%2Fmetadlm-660874" alt="Technical Report"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-0f766e" alt="License"></a>
@@ -119,11 +120,13 @@ model = AutoModelForImageTextToText.from_pretrained(
 
 ```bibtex
 @misc{wei2026overtone,
-  title  = {OVERTONE: Decoupling Block-Diffusion Proposals from Evolving Autoregressive Backbones},
-  author = {Wei, Fanzhe and Wang, Chenyu and Liu, Li},
-  year   = {2026},
-  note   = {Metask Lab},
-  url    = {https://lab.metask-ai.com/metadlm}
+  title         = {OVERTONE: Decoupling Block-Diffusion Proposals from Evolving Autoregressive Backbones},
+  author        = {Wei, Fanzhe and Wang, Chenyu and Liu, Li},
+  year          = {2026},
+  eprint        = {2612.25785},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.LG},
+  url           = {https://arxiv.org/abs/2612.25785}
 }
 ```
 
