@@ -7,6 +7,7 @@ import argparse
 from dataclasses import dataclass
 import inspect
 import os
+import sys
 
 
 _QWEN4_EFFORT_MAP = {
@@ -259,8 +260,54 @@ def _apply_qwen4_bd_defaults(args, cli_mode=None):
                 setattr(args, key, value)
         if hybrid and not getattr(args, "speculative_draft_model_path", None) and getattr(args, "model_path", None):
             args.speculative_draft_model_path = args.model_path
+        argv = sys.argv[1:]
+
+        def _cli_has(flag: str) -> bool:
+            prefix = flag + "="
+            return any(tok == flag or tok.startswith(prefix) for tok in argv)
+
+        raw_rc_env = os.environ.get("METADLM_ENABLE_RADIX_CACHE")
+        if raw_rc_env is None:
+            raw_rc_env = os.environ.get("QWEN4_ENABLE_RADIX_CACHE")
+        if raw_rc_env is not None:
+            enable_radix = raw_rc_env.strip().lower() not in ("0", "false", "no", "off", "")
+        else:
+            # Out-of-the-box caching for auto/exact/fast serving; preserve legacy eval default when unset.
+            enable_radix = config.mode != "legacy"
+
         if hasattr(args, "disable_radix_cache"):
-            args.disable_radix_cache = True
+            if not enable_radix:
+                args.disable_radix_cache = True
+            elif not _cli_has("--disable-radix-cache"):
+                args.disable_radix_cache = False
+
+        if enable_radix and not getattr(args, "disable_radix_cache", False):
+            # Keep KV > 1M and max_running_requests=32 on 1xH200 (default 0.9 shrinks KV below 1M).
+            if (
+                hasattr(args, "mamba_full_memory_ratio")
+                and not _cli_has("--mamba-full-memory-ratio")
+                and getattr(args, "mamba_full_memory_ratio", None) is None
+            ):
+                args.mamba_full_memory_ratio = float(os.environ.get("METADLM_MAMBA_FULL_MEM_RATIO", "0.42"))
+            # Level 3 checkpoints at prefill chunk boundaries so the 2nd repeat hits immediately.
+            if (
+                hasattr(args, "hybrid_cache_checkpoints_level")
+                and not _cli_has("--hybrid-cache-checkpoints-level")
+            ):
+                args.hybrid_cache_checkpoints_level = int(os.environ.get("METADLM_HYBRID_CACHE_CKPT_LEVEL", "3"))
+            if (
+                hasattr(args, "enable_cache_report")
+                and not _cli_has("--enable-cache-report")
+                and not _cli_has("--no-enable-cache-report")
+            ):
+                args.enable_cache_report = True
+            # CPU-side content-addressed multimodal preprocessing cache (0 GPU VRAM).
+            if (
+                hasattr(args, "mm_preprocess_cache_size_mb")
+                and not _cli_has("--mm-preprocess-cache-size-mb")
+                and getattr(args, "mm_preprocess_cache_size_mb", None) is None
+            ):
+                args.mm_preprocess_cache_size_mb = int(os.environ.get("METADLM_MM_PREPROCESS_CACHE_MB", "256"))
         if hasattr(args, "ple_offload_embedding") and not os.environ.get("METADLM_KEEP_PLE_ON_GPU"):
             args.ple_offload_embedding = True
             if hasattr(args, "ple_offload_backend") and not getattr(args, "ple_offload_backend", None):

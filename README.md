@@ -9,7 +9,7 @@
 
 Official inference runtime for **[`metask-ai/MetaDlm-35B-A3B`](https://huggingface.co/metask-ai/MetaDlm-35B-A3B)** — an open-weights `1M`-context native multimodal (`text + image + video`) block-diffusion language model (`35B` total / `3B` active MoE).
 
-Installing `metadlm-sglang` automatically registers the `MetaDlmForConditionalGeneration` architecture, fused Triton dual-stream block-diffusion kernels, and the `--metadlm-mode {auto,exact,fast}` CLI gear (default: **`auto`**) on **SGLang 1.0.0+**, while remaining 100% compatible with native Qwen4 request-level `reasoning_effort` (`xhigh` / `high` / `low` / `off`) and `enable_thinking` controls.
+Installing `metadlm-sglang` automatically registers the `MetaDlmForConditionalGeneration` architecture, fused Triton dual-stream block-diffusion kernels, the `--metadlm-mode {auto,exact,fast}` CLI gear (default: **`auto`**), **out-of-the-box text + multimodal prefix caching** (`UnifiedRadixCache` with `mamba_full_memory_ratio=0.42`, `hybrid_cache_checkpoints_level=3`, `enable_cache_report=True`, and `mm_preprocess_cache_size_mb=256`), and simultaneous compatibility with Qwen4 native `reasoning_effort` (`xhigh` / `high` / `low` / `off`) and OpenAI effort aliases (`max` / `ultra` / `medium` / `minimal` / `none`) on **SGLang 1.0.0+**.
 
 ---
 
@@ -68,8 +68,25 @@ python3 -m sglang.launch_server \
 
 | Per-Request Qwen4 Gear | OpenAI / SGLang Request Field | Simultaneous Effect with `--metadlm-mode` |
 | :--- | :--- | :--- |
-| **`xhigh` / `high` *(default)* / `low`** | `reasoning_effort="high"` *(or `"xhigh"`, `"low"`)* | Injects native Qwen4 effort tier (`<think>` open); accelerates `<think>...</think>` via the active mode (`auto` / `exact` / `fast`) and hardware-latches strict exact verification (`δ = 0.0`) once `</think>` closes. |
-| **`off`** *(or `none`, `enable_thinking=False`)* | `reasoning_effort="off"` *(or `extra_body={"chat_template_kwargs": {"enable_thinking": False}}`)* | Prefills closed `<think></think>` for direct answers and automatically latches `δ = 0.0` strict exact verification from token 0 across all modes (`auto`, `exact`, and `fast`). |
+| **`xhigh` / `high` *(default)* / `low`** | `reasoning_effort="high"` *(aliases: `"max"`/`"ultra"` → `"xhigh"`, `"medium"` → `"high"`, `"minimal"` → `"low"`)* | Injects native Qwen4 effort tier (`<think>` open); accelerates `<think>...</think>` via the active mode (`auto` / `exact` / `fast`) and hardware-latches strict exact verification (`δ = 0.0`) once `</think>` closes. |
+| **`off`** | `reasoning_effort="off"` *(aliases: `"none"`, `"no_think"`, `"disabled"`, or `extra_body={"chat_template_kwargs": {"enable_thinking": False}}`)* | Prefills closed `<think></think>` for direct answers and automatically latches `δ = 0.0` strict exact verification from token 0 across all modes (`auto`, `exact`, and `fast`). |
+
+### 3. Prefix & Multimodal Caching (Enabled Out of the Box)
+
+For `auto`, `exact`, and `fast` modes, `metadlm-sglang` automatically configures SGLang 1.0.0's `UnifiedRadixCache` (`FULL + MAMBA` with `extra_buffer`) so both text and multimodal (`image` / `video`) KV prefixes are reused without extra CLI flags (unless overridden by explicit flags):
+
+| Setting | Default | Why |
+| :--- | :--- | :--- |
+| `disable_radix_cache` | `False` | Enables cross-request text & multimodal KV prefix reuse via `UnifiedRadixCache`. |
+| `--mamba-full-memory-ratio` | `0.42` | Keeps full KV pool `> 1M` (`1,225,280` tokens) and `max_running_requests=32` with `178` Mamba slots on 1×H200 (`--mem-fraction-static 0.78`; SGLang's default `0.9` shrinks KV below `1M`). |
+| `--hybrid-cache-checkpoints-level` | `3` | Checkpoints at prefill chunk boundaries so the **2nd** request hits immediately even when decode crosses a 256-token boundary. |
+| `--enable-cache-report` | `True` | Reports `cached_tokens` in OpenAI Chat Completions and Responses API `usage` payloads. |
+| `--mm-preprocess-cache-size-mb` | `256` | CPU-only content-addressed multimodal preprocessing cache (`0` GPU VRAM). |
+
+> **Notes**:
+> - SGLang 1.0.0's `--enable-prefix-mm-cache` is only for disaggregated `--encoder-only` servers (it raises `ValueError` in unified single-server mode). Unified serving caches multimodal image/video KV prefixes automatically via `UnifiedRadixCache`.
+> - For strict cold-prefill benchmarking, disable prefix caching with `METADLM_ENABLE_RADIX_CACHE=0` or `--disable-radix-cache`.
+> - Override defaults via CLI flags or env vars: `METADLM_MAMBA_FULL_MEM_RATIO`, `METADLM_HYBRID_CACHE_CKPT_LEVEL`, `METADLM_MM_PREPROCESS_CACHE_MB`.
 
 ---
 
