@@ -12,6 +12,61 @@ from typing import Any, Iterable, Tuple
 import torch
 
 _AUX_WEIGHT_PREFIXES = ("block_diffusion.", "coupled_sampler.", "phase_gate.")
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+_DISABLE_MODES = frozenset({"off", "0", "false", "none"})
+
+
+def _get_explicit_mode_env() -> str:
+    raw = os.environ.get("METADLM_MODE")
+    if raw is None or not raw.strip():
+        raw = os.environ.get("QWEN4_BD_MODE")
+    return (raw or "").strip().lower()
+
+
+def _has_cli_flag(argv: Iterable[str], flag: str) -> bool:
+    prefix = flag + "="
+    for tok in argv:
+        s = str(tok)
+        if s == "--":
+            break
+        if s == flag or s.startswith(prefix):
+            return True
+    return False
+
+
+def _extract_flag_value(argv: Iterable[str], flag: str) -> str:
+    prefix = flag + "="
+    it = iter(argv)
+    for tok in it:
+        s = str(tok)
+        if s == "--":
+            break
+        if s == flag:
+            return str(next(it, ""))
+        if s.startswith(prefix):
+            return s[len(prefix):]
+    return ""
+
+
+def _is_sglang_launcher_argv(argv: Tuple[str, ...]) -> bool:
+    if not argv:
+        return False
+    prog = str(argv[0]).replace("\\", "/").lower()
+    base = os.path.basename(prog)
+    if base in ("sglang", "metadlm-serve") or prog.endswith((
+        "/sglang/launch_server.py",
+        "sglang/launch_server.py",
+        "/sglang/srt/entrypoints/http_server.py",
+        "sglang/srt/entrypoints/http_server.py",
+        "sglang.launch_server",
+        "sglang.srt.entrypoints.http_server",
+    )):
+        return True
+    if len(argv) >= 3 and (base.startswith("python") or argv[0] == "-m"):
+        idx = 1 if base.startswith("python") else 0
+        if idx + 1 < len(argv) and argv[idx] == "-m":
+            return str(argv[idx + 1]).lower().startswith("sglang")
+    return False
 
 def _ensure_plugin_env_for_model(model_path: Any) -> None:
     if not model_path:
@@ -148,13 +203,18 @@ def _install_metadlm_cli_patch() -> None:
 
     def add_cli_args(parser: argparse.ArgumentParser):
         res = orig_add(parser)
-        parser.add_argument(
-            "--metadlm-mode",
-            choices=("auto", "exact", "fast"),
-            action=_SetBDMode,
-            default=argparse.SUPPRESS,
-            help="MetaDlm inference mode (default: auto): auto (adaptive), exact (lossless TV=0), or fast (bounded-margin).",
-        )
+        if "--metadlm-mode" not in getattr(parser, "_option_string_actions", {}):
+            parser.add_argument(
+                "--metadlm-mode",
+                choices=("auto", "exact", "fast"),
+                action=_SetBDMode,
+                default=argparse.SUPPRESS,
+                help="MetaDlm inference mode (default: auto): auto (adaptive), exact (lossless TV=0), or fast (bounded-margin).",
+            )
+        from sglang_q4.qwen4_bd_mode import _record_parser_options, _wrap_parser_capture_argv
+
+        _record_parser_options(parser)
+        _wrap_parser_capture_argv(parser)
         return res
 
     ServerArgs.add_cli_args = staticmethod(add_cli_args)
@@ -166,20 +226,36 @@ def _install_metadlm_cli_patch() -> None:
         def from_cli_args(cls, raw_args, *p, **kw):
             cli_mode = getattr(raw_args, "_qwen4_bd_cli_mode", None)
             model_path = getattr(raw_args, "model_path", None)
-            if cli_mode is not None or (model_path and "metadlm" in str(model_path).lower()):
+            if isinstance(raw_args, (list, tuple)):
+                cli_mode_flag = _extract_flag_value(raw_args, "--metadlm-mode") or _extract_flag_value(
+                    raw_args, "--qwen4-bd-mode"
+                )
+                cli_mode = cli_mode_flag or None
+                model_path = _extract_flag_value(raw_args, "--model-path") or model_path
+            mode_env = _get_explicit_mode_env()
+            if cli_mode is not None or (
+                mode_env not in _DISABLE_MODES
+                and (model_path and "metadlm" in str(model_path).lower())
+            ):
                 _ensure_plugin_env_for_model(model_path)
-            args = orig_from_cli(cls, raw_args, *p, **kw)
-            if cli_mode is not None or (model_path and "metadlm" in str(model_path).lower()):
-                _apply_qwen4_bd_defaults(args, cli_mode=cli_mode)
-            return args
+            return orig_from_cli(cls, raw_args, *p, **kw)
 
         ServerArgs.from_cli_args = from_cli_args
 
     orig_post = getattr(ServerArgs, "__post_init__", None)
     if orig_post is not None:
         def __post_init__(self, *p, **kw):
+            from sglang_q4.qwen4_bd_mode import get_qwen4_cli_context
+
+            ctx = get_qwen4_cli_context()
+            cli_mode = ctx[0] if ctx is not None else None
+            mode_env = _get_explicit_mode_env()
+            env_active = bool(mode_env) and mode_env not in _DISABLE_MODES
             model_path = getattr(self, "model_path", None)
-            if os.environ.get("QWEN4_BD_MODE") or (model_path and "metadlm" in str(model_path).lower()):
+            if cli_mode is not None or (
+                mode_env not in _DISABLE_MODES
+                and (env_active or (model_path and "metadlm" in str(model_path).lower()))
+            ):
                 _ensure_plugin_env_for_model(model_path)
                 _apply_qwen4_bd_defaults(self)
             return orig_post(self, *p, **kw)
@@ -189,17 +265,28 @@ def _install_metadlm_cli_patch() -> None:
     ServerArgs._metadlm_cli_patched = True
 
 def activate_metadlm_sglang(force: bool = False) -> None:
-    argv_str = " ".join(sys.argv)
-    argv_low = argv_str.lower()
-    is_sglang_cli = "sglang" in argv_low
+    argv = tuple(sys.argv)
+    argv_tail = argv[1:]
+    orig_argv = tuple(getattr(sys, "orig_argv", ()) or ())
+    mode_env = _get_explicit_mode_env()
+    has_cli_mode_flag = (
+        _has_cli_flag(argv_tail, "--metadlm-mode")
+        or _has_cli_flag(argv_tail, "--qwen4-bd-mode")
+    )
+    if mode_env in _DISABLE_MODES and not has_cli_mode_flag:
+        return
+
+    is_sglang_cli = _is_sglang_launcher_argv(argv) or (
+        not argv_tail and _is_sglang_launcher_argv(orig_argv)
+    )
+    model_path_val = _extract_flag_value(argv_tail, "--model-path").lower()
+    env_q4_enable = os.environ.get("QWEN4_Q4_ENABLE", "").strip().lower() in _TRUTHY_VALUES
+    is_explicit = bool(force or has_cli_mode_flag)
     should_enable = (
-        force
-        or os.environ.get("QWEN4_Q4_ENABLE", "").strip() in ("1", "true", "TRUE", "yes", "on")
-        or bool(os.environ.get("QWEN4_BD_MODE"))
-        or bool(os.environ.get("METADLM_MODE"))
-        or "--metadlm-mode" in sys.argv
-        or "--qwen4-bd-mode" in sys.argv
-        or (is_sglang_cli and "metadlm" in argv_low)
+        is_explicit
+        or env_q4_enable
+        or (bool(mode_env) and mode_env not in _DISABLE_MODES)
+        or (is_sglang_cli and "metadlm" in model_path_val)
     )
     if is_sglang_cli and not should_enable:
         _install_metadlm_cli_patch()
@@ -222,4 +309,6 @@ def activate_metadlm_sglang(force: bool = False) -> None:
         _install_sglang_config_and_model_bridge()
         _install_metadlm_cli_patch()
     except Exception as exc:
+        if is_explicit:
+            raise RuntimeError(f"[metadlm_sglang] failed to activate MetaDlm hooks: {exc}") from exc
         print(f"[metadlm_sglang] warning: {exc}", file=sys.stderr, flush=True)

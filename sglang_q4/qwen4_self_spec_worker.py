@@ -571,7 +571,39 @@ class IncrementalSeenMaskTracker:
             self._slot_state[i] = st
         return True
 
+def resolve_worker_verify_config(bd_mode: Any) -> Tuple[str, Optional[float], R15MarginGateConfig]:
+    """Resolve (verify_mode, verify_delta, r15_margin_cfg) cleanly across modes.
+
+    In `exact` mode (`bd_mode.mode == "exact"` or `bd_mode.verify_mode == "exact"`),
+    `METADLM_VERIFY_DELTA=0.0` or unset never triggers `R15MarginGateConfig.validate()`.
+    """
+    raw_mode = str(getattr(bd_mode, "verify_mode", "exact"))
+    bd_name = str(getattr(bd_mode, "mode", "")).strip().lower()
+    env_raw = (
+        os.environ.get("METADLM_VERIFY_DELTA", "").strip()
+        or os.environ.get("QWEN4_Q4_VERIFY_DELTA", "").strip()
+    )
+    if bd_name == "exact" or raw_mode.strip().lower() == "exact":
+        if env_raw:
+            env_val = float(env_raw)
+            if not math.isfinite(env_val) or not (0.0 <= env_val <= 1.0):
+                raise ValueError(
+                    f"METADLM_VERIFY_DELTA must be finite and in [0.0, 1.0] in exact mode, got {env_raw!r}"
+                )
+        return "exact", 0.0, R15MarginGateConfig()
+    v_delta_raw = env_raw or "0.60"
+    verify_delta: Optional[float] = float(v_delta_raw) if v_delta_raw else None
+    margin_cfg = (
+        resolve_r15_margin_gate_config(prose_delta=verify_delta)
+        if raw_mode.strip().lower() == "margin_gated"
+        else R15MarginGateConfig()
+    )
+    return raw_mode, verify_delta, margin_cfg
+
+
 def is_batch_k4_eligible(batch: Any) -> bool:
+    if bool(getattr(batch, "has_grammar", False)):
+        return False
     si = getattr(batch, "sampling_info", None)
     if si is not None:
         if not bool(getattr(si, "is_all_greedy", True)):
@@ -588,9 +620,13 @@ def is_batch_k4_eligible(batch: Any) -> bool:
         if bool(getattr(si, "has_watermark_candidates", False)):
             return False
     for req in getattr(batch, "reqs", ()) or ():
+        if getattr(req, "grammar", None) is not None:
+            return False
         sp = getattr(req, "sampling_params", None)
         if sp is None:
             continue
+        if getattr(sp, "grammar", None) is not None:
+            return False
         raw_tk = getattr(sp, "top_k", None)
         raw_t = getattr(sp, "temperature", None)
         is_req_greedy = (raw_tk is not None and int(raw_tk) == 1) or (
@@ -1812,22 +1848,15 @@ def _make_qwen4_self_spec_worker_class():
 
             self.q4_mode = os.environ.get("QWEN4_Q4_MODE", "shadow_fused").strip()
             self.bd_mode = resolve_qwen4_bd_mode()
-            self.verify_mode = self.bd_mode.verify_mode
             self.post_think_state = None
             self.probation_state = None
-            v_delta_raw = "0.0" if self.verify_mode == "exact" else (os.environ.get("METADLM_VERIFY_DELTA", "").strip() or os.environ.get("QWEN4_Q4_VERIFY_DELTA", "").strip() or "0.60")
-            self.verify_delta: Optional[float] = float(v_delta_raw) if v_delta_raw else None
+            self.verify_mode, self.verify_delta, self.r15_margin_cfg = resolve_worker_verify_config(self.bd_mode)
             if self.q4_mode != "verify_only" and self.verify_mode.lower() == "entropy":
                 if self.verify_delta is None or not (0.0 < float(self.verify_delta) <= 1.0):
                     raise ValueError(
                         f"QWEN4_Q4_VERIFY_MODE='entropy' requires 0.0 < QWEN4_Q4_VERIFY_DELTA <= 1.0, "
                         f"got {self.verify_delta!r}"
                     )
-            self.r15_margin_cfg: R15MarginGateConfig = (
-                resolve_r15_margin_gate_config(prose_delta=self.verify_delta)
-                if self.verify_mode.lower() == "margin_gated"
-                else R15MarginGateConfig()
-            )
             if self.q4_mode != "verify_only" and self.verify_mode.lower() == "margin_gated" and not is_r15_enabled():
                 raise ValueError("QWEN4_Q4_VERIFY_MODE='margin_gated' requires QWEN4_R15_ENABLE=1")
             self.sampler_arch = os.environ.get("QWEN4_Q4_SAMPLER_ARCH", "causal_mlp").strip()
@@ -4954,22 +4983,15 @@ def _make_qwen4_dualgear_worker_class(default_dualgear_mode: str = "r13_runway")
 
             self.q4_mode = os.environ.get("QWEN4_Q4_MODE", "shadow_fused").strip()
             self.bd_mode = resolve_qwen4_bd_mode()
-            self.verify_mode = self.bd_mode.verify_mode
             self.post_think_state = None
             self.probation_state = None
-            v_delta_raw = "0.0" if self.verify_mode == "exact" else (os.environ.get("METADLM_VERIFY_DELTA", "").strip() or os.environ.get("QWEN4_Q4_VERIFY_DELTA", "").strip() or "0.60")
-            self.verify_delta: Optional[float] = float(v_delta_raw) if v_delta_raw else None
+            self.verify_mode, self.verify_delta, self.r15_margin_cfg = resolve_worker_verify_config(self.bd_mode)
             if self.q4_mode != "verify_only" and self.verify_mode.lower() == "entropy":
                 if self.verify_delta is None or not (0.0 < float(self.verify_delta) <= 1.0):
                     raise ValueError(
                         f"QWEN4_Q4_VERIFY_MODE='entropy' requires 0.0 < QWEN4_Q4_VERIFY_DELTA <= 1.0, "
                         f"got {self.verify_delta!r}"
                     )
-            self.r15_margin_cfg: R15MarginGateConfig = (
-                resolve_r15_margin_gate_config(prose_delta=self.verify_delta)
-                if self.verify_mode.lower() == "margin_gated"
-                else R15MarginGateConfig()
-            )
             if self.q4_mode != "verify_only" and self.verify_mode.lower() == "margin_gated" and not is_r15_enabled():
                 raise ValueError("QWEN4_Q4_VERIFY_MODE='margin_gated' requires QWEN4_R15_ENABLE=1")
             self.hysteresis: Optional[R15HysteresisController] = (

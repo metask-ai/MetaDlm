@@ -15,7 +15,7 @@ Installing `metadlm-sglang` automatically registers the `MetaDlmForConditionalGe
 
 ## Requirements
 
-- **Hardware**: NVIDIA Hopper / Ampere / Ada GPU (single `H200 141GB` recommended for BF16 `1M` context; `80GB` A100/H100 for standard context lengths or W4A16)
+- **Hardware**: NVIDIA Hopper / Ampere / Ada GPU (single `H200 141GB` recommended for BF16 `1M` context; `80GB` A100/H100 requires `TP>=2` or `W4A16` for `1M` context, or shorter context lengths)
 - **Python**: `>= 3.10`
 - **SGLang**: `>= 1.0.0` (with `Qwen4` model support)
 - **Transformers**: `>= 5.19.0` (with `Qwen4` config/tokenizer support)
@@ -37,6 +37,8 @@ pip install -e ./MetaDlm
 
 Once installed, `metadlm-sglang` auto-activates whenever `sglang.launch_server` (or `metadlm-serve`) is invoked with `--metadlm-mode` or a `MetaDlm` checkpoint path—including across all spawned tensor-parallel and scheduler worker processes.
 
+> Install into a Python environment's `site-packages/` (e.g., `pip install -e ./MetaDlm` inside your venv) rather than `pip install --target` + `PYTHONPATH`, because Python's `site.py` does not execute `.pth` files from `PYTHONPATH` in `multiprocessing.spawn` worker processes.
+
 ---
 
 ## Quickstart: Launch OpenAI-Compatible Server
@@ -50,11 +52,11 @@ python3 -m sglang.launch_server \
   --context-length 1048576 \
   --tp-size 1 \
   --dtype bfloat16 \
-  --mem-fraction-static 0.90 \
+  --mem-fraction-static 0.78 \
   --metadlm-mode auto
 ```
 
-*(Equivalent CLI shorthand: `metadlm-serve --model-path metask-ai/MetaDlm-35B-A3B --trust-remote-code`; omitting `--metadlm-mode` defaults to `auto`.)*
+*(On 1×H200 141GB, `--mem-fraction-static 0.78` with default `mamba_full_memory_ratio=0.42` yields `KV=1.225M` (`1,225,280` tokens), `max_running_requests=32`, and `178` Mamba slots. On 80GB A100/H100 GPUs, use `--tp-size 2` (`TP>=2`) or `W4A16` quantization for `1M` BF16-class capacity. Equivalent CLI shorthand: `metadlm-serve --model-path metask-ai/MetaDlm-35B-A3B --trust-remote-code`; omitting `--metadlm-mode` defaults to `auto`.)*
 
 ### 2. Inference Modes (`--metadlm-mode`) & Native Qwen4 Reasoning Gears
 
@@ -87,6 +89,19 @@ For `auto`, `exact`, and `fast` modes, `metadlm-sglang` automatically configures
 > - SGLang 1.0.0's `--enable-prefix-mm-cache` is only for disaggregated `--encoder-only` servers (it raises `ValueError` in unified single-server mode). Unified serving caches multimodal image/video KV prefixes automatically via `UnifiedRadixCache`.
 > - For strict cold-prefill benchmarking, disable prefix caching with `METADLM_ENABLE_RADIX_CACHE=0` or `--disable-radix-cache`.
 > - Override defaults via CLI flags or env vars: `METADLM_MAMBA_FULL_MEM_RATIO`, `METADLM_HYBRID_CACHE_CKPT_LEVEL`, `METADLM_MM_PREPROCESS_CACHE_MB`.
+
+### 4. Production Security & Serving Notes
+
+In `auto`, `exact`, and `fast` modes, `metadlm-sglang` enforces safe runtime defaults out of the box:
+
+- **`allow_local_media_files=False` by default**: Prevents arbitrary local file reads via multimodal `file://` or path inputs (unlike SGLang's upstream default). Opt in only in trusted local environments with `--allow-local-media-files` or `METADLM_ALLOW_LOCAL_MEDIA_FILES=1`.
+- **`media_url_timeout=30.0` by default**: Bounds outbound multimodal URL fetches when unset (tunable via `--media-url-timeout` or `METADLM_MEDIA_URL_TIMEOUT`).
+- **Restrict remote media fetches**: Configure `--allowed-media-domains` to allowlist trusted hosts and block SSRF targets.
+- **Admin auth & queue protection**: Set `--admin-api-key` for privileged endpoints, cap backlog with `--max-queued-requests`, and expose Prometheus telemetry with `--enable-metrics` behind an internal network.
+- **Terminate TLS at a reverse proxy**: Place SGLang behind a TLS-terminating reverse proxy (e.g., Nginx/Envoy/Caddy) with request rate limits and authentication for external exposure.
+- **`/v1/responses` reasoning effort enum**: Use `"none"` (not `"off"`) in `/v1/responses` payloads; `/v1/chat/completions` accepts both `"off"` and `"none"`.
+- **Thinking + `json_schema` token budget**: When reasoning is enabled alongside `response_format={"type": "json_schema", ...}`, allocate sufficient `max_tokens` to cover both `<think>...</think>` and the final JSON payload so structured output is not truncated.
+- **Raw `Qwen4` alias directories without Jinja `chat_template`**: Pass `--chat-template <model>/tokenizer-compat/chat_template.jinja --reasoning-parser response_template --tool-call-parser response_template` to separate `reasoning_content` and structured `tool_calls` (otherwise reasoning and `<tool_call>` XML appear inline in `message.content`).
 
 ---
 

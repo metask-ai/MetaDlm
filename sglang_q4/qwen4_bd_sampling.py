@@ -114,6 +114,8 @@ def verify_block_point_mass_unbiased(target_logits_3d, draft_ids_2d, *, seen_mas
     return K4LikeVerifyResult(lens, count, index, tokens)
 
 def supports_residual_sampling(batch):
+    if bool(getattr(batch, "has_grammar", False)):
+        return False
     si = getattr(batch, "sampling_info", None)
     if any(getattr(si,k,None) is not None for k in ("logit_bias","grammar_mask")):
         return False
@@ -122,9 +124,13 @@ def supports_residual_sampling(batch):
     if getattr(si,"has_watermark_candidates",False) or getattr(si,"has_custom_logit_processor",False):
         return False
     stochastic = False
-    for req in batch.reqs:
+    for req in getattr(batch, "reqs", ()) or ():
+        if getattr(req, "grammar", None) is not None:
+            return False
         sp = getattr(req, "sampling_params", None)
         if sp is None:
+            return False
+        if getattr(sp, "grammar", None) is not None:
             return False
         if any(getattr(obj,k,None) for obj in (req,sp) for k in
                ("frequency_penalty","min_new_tokens","logit_bias","grammar","custom_logit_processor","watermark")):
